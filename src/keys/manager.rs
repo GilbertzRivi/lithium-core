@@ -896,6 +896,12 @@ impl<P: MkProvider + Send + Sync + 'static> KeyManager<P> {
         if rotation_enabled && rotate_every < KeyManagerConfig::MIN_ROTATE_EVERY {
             return Err(LithiumError::malformed_input("rotate_every_too_small"));
         }
+        // MemoryLocking stays ungated for EphemeralStoreManager, so the opt-in is enforced here.
+        if locking == MemoryLocking::BestEffort && cfg!(not(feature = "best-effort")) {
+            return Err(LithiumError::malformed_input(
+                "best_effort_locking_requires_feature",
+            ));
+        }
         let root_dir = base_dir.join("KeyManager");
         let pub_dir = root_dir.join(PUB_DIR);
         let priv_dir = root_dir.join(PRIV_DIR);

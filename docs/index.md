@@ -58,7 +58,7 @@ separation are implemented faithfully.
 - Public API tests: `crypto_tests` (66), `hpke_tests` (46), 
   `hpke_stream_tests` (6), `secret_tests` (75), `password_tests` (7), 
   `opaque_tests` (13), `store_tests` (15), and the `keymanager_*` suites 
-  (15, or 16 with `best-effort`).
+  (17, or 18 with `best-effort`).
 - Fuzzing: 14 `cargo-fuzz` targets on the surfaces that parse 
   untrusted input (`keyfile_parse`, `secret_json`, `opaque_parse`, 
   `kyberbox_decrypt`, `aead_decrypt`, `sign_verify`, `hpke_open`, 

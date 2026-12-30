@@ -1,7 +1,13 @@
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+ignore = [
+    # crypto-bigint 0.5 comes only from elliptic-curve 0.13, which opaque-ke 4 and
+    # voprf 0.5 pin; no stable release moves off it. The OPAQUE suite is Ristretto255,
+    # so elliptic-curve is used only for expand_message_xmd, which does no bigint
+    # arithmetic. Drop this with opaque-ke 5, and before adding a NIST curve suite.
+    { id = "RUSTSEC-2026-0387", reason = "affected bigint arithmetic is not reached by the Ristretto255 suite" },
+]
 
 [licenses]
 version = 2

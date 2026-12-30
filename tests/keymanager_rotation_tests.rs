@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use lithium_core::keys::{KeyManager, MkProvider, PublicCachePolicy, RotationErrorPolicy};
-use lithium_core::secrets::SecByte32;
+use lithium_core::secrets::{SecByte32, SecretBytes};
 use lithium_core::{ErrorKind, LithiumError, Result};
 
 struct FlakyMk {
@@ -270,6 +270,111 @@ fn concurrent_get_or_create_agrees_on_one_secret() {
         &persisted, first,
         "the observed secret must be the one on disk"
     );
+
+    drop(km);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(feature = "best-effort")]
+#[test]
+fn concurrent_create_in_rename_mode_agrees_on_one_secret() {
+    use std::sync::Barrier;
+
+    use lithium_core::keys::{KeyManagerConfig, MemoryLocking};
+
+    const THREADS: usize = 8;
+
+    let dir = tmp_dir("race-rename");
+    std::fs::remove_dir_all(&dir).ok();
+
+    let km = KeyManager::start_with_config(
+        &dir,
+        FlakyMk {
+            path: dir.join("mk"),
+            fail: Arc::new(AtomicBool::new(false)),
+        },
+        KeyManagerConfig::new(MemoryLocking::Require, PublicCachePolicy::RepairMissingOnly)
+            .create_new_rename_best_effort(),
+        RotationErrorPolicy::Callback(Box::new(|_| {})),
+    )
+    .unwrap();
+
+    for round in 0..25u8 {
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let workers: Vec<_> = (0..THREADS)
+            .map(|id| {
+                let (km, barrier) = (km.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let secret = km.get_or_create_secret32(&[b's', round]).unwrap();
+                    barrier.wait();
+                    let blob = km
+                        .load_or_create_sealed_blob(&[b'b', round], || {
+                            Ok(SecretBytes::new(vec![id as u8; 100]))
+                        })
+                        .unwrap();
+                    (secret, blob)
+                })
+            })
+            .collect();
+        let results: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+
+        let secret = km.get_or_create_secret32(&[b's', round]).unwrap();
+        let blob = km
+            .load_or_create_sealed_blob(&[b'b', round], || panic!("blob must already exist"))
+            .unwrap();
+        for (seen_secret, seen_blob) in &results {
+            assert_eq!(
+                *seen_secret, secret,
+                "every racing caller must observe the persisted secret"
+            );
+            assert_eq!(
+                seen_blob.expose_as_slice(),
+                blob.expose_as_slice(),
+                "every racing caller must observe the persisted blob"
+            );
+        }
+    }
+
+    drop(km);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn oversized_sealed_blob_is_rejected_and_does_not_block_rotation() {
+    let dir = tmp_dir("oversized-blob");
+    std::fs::remove_dir_all(&dir).ok();
+
+    let mk_path = dir.join("mk");
+    let km = KeyManager::start(
+        &dir,
+        FlakyMk {
+            path: mk_path.clone(),
+            fail: Arc::new(AtomicBool::new(false)),
+        },
+        PublicCachePolicy::RepairMissingOnly,
+        RotationErrorPolicy::Strict(Box::new(|_| {})),
+    )
+    .unwrap();
+
+    let err = km
+        .load_or_create_sealed_blob(b"blob", || Ok(SecretBytes::new(vec![7u8; 70_000])))
+        .expect_err("a blob that could not be read back must not be stored");
+    assert!(matches!(err.kind, ErrorKind::InvalidLength { .. }));
+
+    let mk_before = std::fs::read(&mk_path).unwrap();
+    km.set_rotate_interval(Duration::from_millis(40)).unwrap();
+    assert!(
+        wait_until(|| std::fs::read(&mk_path)
+            .map(|b| b != mk_before)
+            .unwrap_or(false)),
+        "a rejected blob must leave rotation working"
+    );
+
+    let stored = km
+        .load_or_create_sealed_blob(b"blob", || Ok(SecretBytes::new(vec![8u8; 100])))
+        .expect("the label must stay usable after a rejected blob");
+    assert_eq!(stored.expose_as_slice(), &[8u8; 100]);
 
     drop(km);
     std::fs::remove_dir_all(&dir).ok();

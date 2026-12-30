@@ -88,6 +88,36 @@ fn best_effort_still_rejects_a_live_second_instance() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[cfg(not(feature = "best-effort"))]
+#[test]
+fn best_effort_memory_locking_requires_the_feature() {
+    use lithium_core::keys::{KeyManagerConfig, MemoryLocking};
+
+    let dir = tmp_dir("gated-locking");
+    std::fs::remove_dir_all(&dir).ok();
+
+    match KeyManager::start_with_config(
+        &dir,
+        FileMk {
+            path: dir.join("mk"),
+        },
+        KeyManagerConfig::new(
+            MemoryLocking::BestEffort,
+            PublicCachePolicy::RepairMissingOnly,
+        ),
+        RotationErrorPolicy::Callback(Box::new(|_| {})),
+    ) {
+        Err(e) => assert_eq!(
+            e.kind,
+            ErrorKind::MalformedInput {
+                reason: "best_effort_locking_requires_feature"
+            }
+        ),
+        Ok(_) => panic!("unlocked memory must not be reachable without the feature"),
+    }
+    assert!(!dir.exists(), "a rejected config must not touch the disk");
+}
+
 #[test]
 fn different_kinds_do_not_contend() {
     let dir = tmp_dir("kinds");

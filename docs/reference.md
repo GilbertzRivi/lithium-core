@@ -471,6 +471,7 @@ KeyManager::start_best_effort(base_dir, mk_provider, public_cache_policy, rotati
 KeyManagerConfig::new(locking, public_cache_policy)
     .rotate_every(interval: Duration)   // default KeyManagerConfig::DEFAULT_ROTATE_EVERY (1h)
     .arena_capacity(bytes: usize)       // default KeyManagerConfig::DEFAULT_ARENA_CAPACITY (8 KiB)
+    .create_new_rename_best_effort()    // `best-effort` feature only
 KeyManager::start_with_config(base_dir, mk_provider, config, rotation_error_policy) -> Result<KeyManager<P>>
 
 #[cfg(feature = "insecure-plaintext-mk")]  // dev/tests only
@@ -503,7 +504,9 @@ sealing it under the MK on first use and loading it thereafter.
 `encrypt_with_label` / `decrypt_with_label` use that secret as the AEAD
 key, so a round-trip needs the same label and `aad`.
 `load_or_create_sealed_blob` is the variable-length variant: it seals the
-output of `generate` under the label on first use.
+output of `generate` under the label on first use. A keyfile is at most
+64 KiB, which leaves 65396 bytes for the blob; a larger one fails with
+`InvalidLength` and nothing is written.
 
 `sign_double` loads the Ed25519 and ML-DSA-87 signing seeds into the
 locked arena for the call, signs `message` under `ctx` with both, and
@@ -553,6 +556,14 @@ Android), `start` fails closed. `KeyManagerConfig::file_lock_best_effort`
 reports the reason to a callback; a live second instance is still rejected,
 because two writers on one store cannot coexist.
 
+New label-based secrets are created with `hard_link`, which never replaces
+an existing file. `KeyManagerConfig::create_new_rename_best_effort` (behind
+the `best-effort` feature) uses `rename` instead, for platforms that deny
+`link(2)` on the store directory. Threads of one process still agree on one
+secret per label, but other processes are excluded only by the store lock,
+so combining it with `file_lock_best_effort` leaves them unguarded where
+that lock is unsupported.
+
 `KeyManager` owns a small `SecretArena` (see `secrets::arena`). `start`
 is fail-closed: if that arena cannot be locked into RAM it returns an
 error. `start_best_effort` (behind the `best-effort` feature) is the
@@ -560,7 +571,9 @@ deliberate opt-in that instead proceeds on swappable memory;
 `memory_locked()` then reports the actual state (log or attest it, do not
 surface it as a user prompt). The two constructors are the
 `MemoryLocking::{Require, BestEffort}` policy, re-exported as
-`keys::MemoryLocking`.
+`keys::MemoryLocking`. Without the `best-effort` feature,
+`start_with_config` rejects `MemoryLocking::BestEffort` with
+`MalformedInput { reason: "best_effort_locking_requires_feature" }`.
 Private keys are load-on-demand: `sign_double` decrypts the signing
 seeds into arena-backed handles (`ArenaByte32`) in locked memory for the
 call and drops them after; the seeds never leave the manager. The `raw`

@@ -4,6 +4,8 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "best-effort")]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hkdf::Hkdf;
@@ -212,27 +214,23 @@ pub fn write_secure_new(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "best-effort")]
+static RENAME_NEW_LOCK: Mutex<()> = Mutex::new(());
+
 /// Best-effort create-only write that swaps the tmp file in via `rename`
 /// instead of `hard_link`. Some Android/SELinux policies deny `link(2)` on the
 /// keystore directory, which breaks [`write_secure_new`]; `rename(2)` is
 /// permitted there. Unlike `hard_link`, `rename` cannot atomically refuse to
-/// clobber an existing file, so this pre-checks the path and otherwise relies
-/// on the KeyManager single-writer lock for exclusion. The pre-check races with
-/// a concurrent writer that lacks the lock. Opt in only where `link` is
-/// unavailable.
+/// clobber an existing file, so the existence check and the `rename` run under
+/// a process-wide lock. Other processes are excluded only by the KeyManager
+/// single-writer lock; the check still races with one that lacks it. Opt in
+/// only where `link` is unavailable.
 #[cfg(feature = "best-effort")]
 pub fn write_secure_new_best_effort(path: &Path, data: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         ensure_private_dir(parent)?;
-    }
-
-    if path.try_exists().map_err(LithiumError::io)? {
-        return Err(LithiumError::io(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "keyfile already exists",
-        )));
     }
 
     let (mut f, tmp) = create_private_tmp(path)?;
@@ -248,7 +246,19 @@ pub fn write_secure_new_best_effort(path: &Path, data: &[u8]) -> Result<()> {
         return Err(e);
     }
 
-    if let Err(e) = fs::rename(&tmp, path) {
+    let rename_res = {
+        let _exclusive = RENAME_NEW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        match path.try_exists() {
+            Ok(false) => fs::rename(&tmp, path),
+            Ok(true) => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "keyfile already exists",
+            )),
+            Err(e) => Err(e),
+        }
+    };
+
+    if let Err(e) = rename_res {
         let _ = fs::remove_file(&tmp);
         return Err(LithiumError::io(e));
     }
@@ -467,7 +477,7 @@ fn encode_encrypted(mk: &[u8], payload: &[u8], key_type: &str) -> Result<Vec<u8>
     let (ct_wrap, nonce_wrap) = wrap_dek(&kek, &dek, &aad)?;
     let (ct_payload, nonce_payload) = encrypt_payload(&dek, payload, &aad)?;
 
-    Ok(build_record(
+    let record = build_record(
         KEYFILE_VERSION,
         ALG_ID_AES256_GCM_SIV,
         DEK_LEN,
@@ -476,7 +486,14 @@ fn encode_encrypted(mk: &[u8], payload: &[u8], key_type: &str) -> Result<Vec<u8>
         &ct_wrap,
         &nonce_payload,
         &ct_payload,
-    ))
+    );
+    if record.len() as u64 > MAX_KEYFILE_SIZE {
+        return Err(LithiumError::invalid_len(
+            MAX_KEYFILE_SIZE as usize,
+            record.len(),
+        ));
+    }
+    Ok(record)
 }
 
 pub fn save_secret32_encrypted(
@@ -704,6 +721,32 @@ mod tests {
         let path = dir.join("big.keyf");
         write_secure(&path, &vec![0u8; (MAX_KEYFILE_SIZE + 1) as usize]).unwrap();
         assert!(read_keyfile_bytes(&path).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn payload_size_limit_is_enforced_on_write() {
+        const MAX_PAYLOAD: usize = 65_396;
+
+        let dir = std::env::temp_dir().join(format!("lithium-maxpayload-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mk = [0x11u8; 32];
+
+        let fits = dir.join("fits.keyf");
+        save_bytes_encrypted_new(&fits, &mk, &[0x22u8; MAX_PAYLOAD], "t").unwrap();
+        assert_eq!(fs::metadata(&fits).unwrap().len(), MAX_KEYFILE_SIZE);
+        assert_eq!(
+            load_bytes_decrypted(&fits, &mk, "t").unwrap().len(),
+            MAX_PAYLOAD
+        );
+        rewrap_keyfile_dek(&fits, &mk, &[0x33u8; 32], "t").unwrap();
+
+        let too_big = dir.join("too-big.keyf");
+        let payload = [0x22u8; MAX_PAYLOAD + 1];
+        assert!(save_bytes_encrypted_new(&too_big, &mk, &payload, "t").is_err());
+        assert!(save_bytes_encrypted(&too_big, &mk, &payload, "t").is_err());
+        assert!(!too_big.exists());
+
         let _ = fs::remove_dir_all(&dir);
     }
 
